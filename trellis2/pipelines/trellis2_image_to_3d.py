@@ -2,6 +2,8 @@ from typing import *
 import torch
 import torch.nn as nn
 import numpy as np
+import time
+from contextlib import contextmanager
 from PIL import Image
 from .base import Pipeline
 from . import samplers, rembg
@@ -452,6 +454,18 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             self.models['tex_slat_decoder'].cpu()
         return ret
     
+    @contextmanager
+    def _profile_stage(self, name: str):
+        # Opt-in synchronized wall timing includes compilation / CPU work.
+        if not getattr(self, "profile_stages", False):
+            yield
+            return
+        torch.cuda.synchronize(self.device)
+        start = time.perf_counter()
+        yield
+        torch.cuda.synchronize(self.device)
+        print(f"TRELLIS stage={name} seconds={time.perf_counter() - start:.3f}", flush=True)
+
     @torch.no_grad()
     def decode_latent(
         self,
@@ -467,11 +481,14 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             tex_slat (SparseTensor): The structured latent for texture.
             resolution (int): The resolution of the output.
         """
-        meshes, subs = self.decode_shape_slat(shape_slat, resolution)
-        tex_voxels = self.decode_tex_slat(tex_slat, subs)
+        with self._profile_stage('shape_decode_including_mesh_extraction'):
+            meshes, subs = self.decode_shape_slat(shape_slat, resolution)
+        with self._profile_stage('texture_decode'):
+            tex_voxels = self.decode_tex_slat(tex_slat, subs)
         out_mesh = []
         for m, v in zip(meshes, tex_voxels):
-            m.fill_holes()
+            with self._profile_stage('fill_holes'):
+                m.fill_holes()
             out_mesh.append(
                 MeshWithVoxel(
                     m.vertices, m.faces,
@@ -534,15 +551,18 @@ class Trellis2ImageTo3DPipeline(Pipeline):
             raise ValueError(f"Invalid pipeline type: {pipeline_type}")
         
         if preprocess_image:
-            image = self.preprocess_image(image)
+            with self._profile_stage('preprocess'):
+                image = self.preprocess_image(image)
         torch.manual_seed(seed)
-        cond_512 = self.get_cond([image], 512)
-        cond_1024 = self.get_cond([image], 1024) if pipeline_type != '512' else None
+        with self._profile_stage('conditioning'):
+            cond_512 = self.get_cond([image], 512)
+            cond_1024 = self.get_cond([image], 1024) if pipeline_type != '512' else None
         ss_res = {'512': 32, '1024': 64, '1024_cascade': 32, '1536_cascade': 32}[pipeline_type]
-        coords = self.sample_sparse_structure(
-            cond_512, ss_res,
-            num_samples, sparse_structure_sampler_params
-        )
+        with self._profile_stage('sparse_structure'):
+            coords = self.sample_sparse_structure(
+                cond_512, ss_res,
+                num_samples, sparse_structure_sampler_params
+            )
         if pipeline_type == '512':
             shape_slat = self.sample_shape_slat(
                 cond_512, self.models['shape_slat_flow_model_512'],
@@ -587,7 +607,9 @@ class Trellis2ImageTo3DPipeline(Pipeline):
                 cond_1024, self.models['tex_slat_flow_model_1024'],
                 shape_slat, tex_slat_sampler_params
             )
-        torch.cuda.empty_cache()
+        # Keep cached allocator blocks available to the decoders in resident mode.
+        if self.low_vram:
+            torch.cuda.empty_cache()
         out_mesh = self.decode_latent(shape_slat, tex_slat, res)
         if return_latent:
             return out_mesh, (shape_slat, tex_slat, res)

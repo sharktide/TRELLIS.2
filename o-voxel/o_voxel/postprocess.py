@@ -256,7 +256,7 @@ def to_glb(
     valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
     
     # Trilinear sampling from the attribute volume (Color, Material props)
-    attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device='cuda')
+    attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device='cuda', dtype=attr_volume.dtype)
     attrs[mask] = grid_sample_3d(
         attr_volume,
         torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1),
@@ -276,12 +276,13 @@ def to_glb(
         print("Finalizing mesh...", end='', flush=True)
     
     mask = mask.cpu().numpy()
+    attrs_np = attrs.cpu().numpy()
     
     # Extract channels based on layout (BaseColor, Metallic, Roughness, Alpha)
-    base_color = np.clip(attrs[..., attr_layout['base_color']].cpu().numpy() * 255, 0, 255).astype(np.uint8)
-    metallic = np.clip(attrs[..., attr_layout['metallic']].cpu().numpy() * 255, 0, 255).astype(np.uint8)
-    roughness = np.clip(attrs[..., attr_layout['roughness']].cpu().numpy() * 255, 0, 255).astype(np.uint8)
-    alpha = np.clip(attrs[..., attr_layout['alpha']].cpu().numpy() * 255, 0, 255).astype(np.uint8)
+    base_color = np.clip(attrs_np[..., attr_layout['base_color']] * 255, 0, 255).astype(np.uint8)
+    metallic = np.clip(attrs_np[..., attr_layout['metallic']] * 255, 0, 255).astype(np.uint8)
+    roughness = np.clip(attrs_np[..., attr_layout['roughness']] * 255, 0, 255).astype(np.uint8)
+    alpha = np.clip(attrs_np[..., attr_layout['alpha']] * 255, 0, 255).astype(np.uint8)
     alpha_mode = 'OPAQUE'
     
     # Inpainting: fill gaps (dilation) to prevent black seams at UV boundaries
